@@ -18,18 +18,24 @@ else
 fi
 """
 
-from concurrent.futures import ThreadPoolExecutor
-from PIL import Image
+from concurrent.futures import ProcessPoolExecutor
+from PIL import Image, ImageOps
+from tqdm import tqdm
+import numpy as np
 import imagehash
 import hashlib
 import signal
 import sys
 import os
 
+IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.bmp', '.webp')
+
 def term(signum, frame):
     print("Exiting...")
     sys.exit(-1)
 signal.signal(signal.SIGINT, term)
+
+THRESHOLD = 8
 
 def hash_file(file_path):
     hasher = hashlib.sha256()
@@ -39,45 +45,81 @@ def hash_file(file_path):
     return hasher.hexdigest()
 
 def hash_image(file_path):
-    try:
-        with Image.open(file_path) as img:
-            return "img_" + str(imagehash.phash(img, hash_size=32))
-    except Exception as e:
-        print(f"Error processing image {file_path}: {e}")
-        return hash_file(file_path)
+    with Image.open(file_path) as img:
+        w, h = img.size
+        if img.getexif().get(0x0112, 1) in (5, 6, 7, 8):
+            w, h = h, w
+        # JPEGs decode straight at reduced scale, way faster than full-res decode
+        img.draft('RGB', (512, 512))
+        img = ImageOps.exif_transpose(img)
+        img.thumbnail((256, 256))
+        if img.mode in ('RGBA', 'LA', 'P', 'PA'):
+            img = img.convert('RGBA')
+            bg = Image.new('RGB', img.size, (255, 255, 255))
+            bg.paste(img, mask=img.getchannel('A'))
+            img = bg
+        else:
+            img = img.convert('RGB')
+        phash = imagehash.phash(img, hash_size=16).hash.flatten()
+        dhash = imagehash.dhash(img, hash_size=16).hash.flatten()
+        return phash, dhash, w, h
 
-hashes = list()
-deleted = 0
-unique = 0
+def process(file_path):
+    info = {"path": file_path, "sha": hash_file(file_path), "size": os.path.getsize(file_path), "img": None}
+    if file_path.lower().endswith(IMAGE_EXTS):
+        try:
+            info["img"] = hash_image(file_path)
+        except Exception:
+            pass
+    return info
 
-def check_file(file_path):
-    global hashes, deleted, unique
-    file_hash = None
-    if file_path.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.webp')):
-        file_hash = hash_image(file_path)
-    else:
-        file_hash = hash_file(file_path)
-    if file_hash in hashes:
-        print("[-]", file_path)
-        os.remove(file_path)
-        deleted += 1
-    else:
-        print("[+]", file_path)
-        hashes.append(file_hash)
-        unique += 1
+def is_discarded(file_path):
+    return any(part.startswith('.discarded') for part in file_path.split(os.sep))
 
-with ThreadPoolExecutor(max_workers = 8) as executor:
+def remove(file_path):
+    os.remove(file_path)
+
+if __name__ == "__main__":
     print("This will recursively DELETE duplicate files.")
     choice = input("Do you want to continue? [y/N] ").strip().lower()
     if choice != 'y':
         print("Cancelled by user")
         sys.exit(-1)
 
-    for root, dirs, files in os.walk('.'):
-        for name in files:
-            file_path = os.path.join(root, name)
-            executor.submit(check_file, file_path)
+    paths = [os.path.join(root, name) for root, dirs, files in os.walk('.') for name in files]
+    with ProcessPoolExecutor() as executor:
+        results = list(tqdm(executor.map(process, paths, chunksize=16), total=len(paths), unit="file"))
 
-    executor.shutdown(wait=True)
+    results.sort(key=lambda r: (is_discarded(r["path"]), (r["img"][2] * r["img"][3]) if r["img"] else 0, r["size"]), reverse=True)
 
-print(f"{deleted} duplicates of {unique} unique files deleted")
+    seen_sha = set()
+    kept_phash = np.empty((len(results), 256), dtype=bool)
+    kept_dhash = np.empty((len(results), 256), dtype=bool)
+    kept_ratio = np.empty(len(results))
+    kept = deleted = unique = 0
+
+    for r in results:
+        if r["sha"] in seen_sha:
+            remove(r["path"])
+            deleted += 1
+            continue
+        seen_sha.add(r["sha"])
+
+        if r["img"]:
+            phash, dhash, w, h = r["img"]
+            ratio = w / h
+            pd = (kept_phash[:kept] != phash).sum(axis=1)
+            dd = (kept_dhash[:kept] != dhash).sum(axis=1)
+            rd = np.abs(kept_ratio[:kept] - ratio) / ratio
+            if ((pd <= THRESHOLD) & (dd <= THRESHOLD) & (rd < 0.02)).any():
+                remove(r["path"])
+                deleted += 1
+                continue
+            kept_phash[kept] = phash
+            kept_dhash[kept] = dhash
+            kept_ratio[kept] = ratio
+            kept += 1
+
+        unique += 1
+
+    print(f"{deleted} duplicates of {unique} unique files deleted")

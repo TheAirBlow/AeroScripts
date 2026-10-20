@@ -11,3 +11,7 @@ tqdm
 adbutils
 requests[socks]
 ijson
+beautifulsoup4
+lxml
+pykakasi
+unidecode
