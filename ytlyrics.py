@@ -22,14 +22,23 @@ fi
 TARGET_LANGUAGE = "English"      # language the lyrics get translated INTO
 TARGET_LANGUAGE_CODE = "en"      # ISO code of the above; if the original is already this, no translation
 
-PROXY_URL = "http://127.0.0.1:6161" # e.g. "http://user:pass@127.0.0.1:8080" or "socks5h://127.0.0.1:1080"
-USE_PROXY_FOR_CLAUDE = True         # also route Claude Code through PROXY_URL (sets HTTPS_PROXY)
+PROXY_URL = None                 # e.g. "http://user:pass@127.0.0.1:8080" or "socks5h://127.0.0.1:1080"
+USE_PROXY_FOR_TRANSLATION = True # also route the translation CLI through PROXY_URL (sets HTTPS_PROXY)
+
+TRANSLATION_BACKEND = "claude"   # "codex" or "claude"
+
+CODEX_BIN = "codex"              # Codex CLI executable (name on PATH or full path)
+CODEX_MODEL = "gpt-5.6-terra"    # "" = the model set in ~/.codex/config.toml
+CODEX_EFFORT = "low"             # reasoning effort: low / medium / high / xhigh ("" = Codex's default)
+CODEX_TIMEOUT = 240              # seconds
+CODEX_EXTRA_ARGS = []            # any extra CLI flags you want to pass
 
 CLAUDE_BIN = "claude"            # Claude Code executable (name on PATH or full path)
 CLAUDE_MODEL = "opus"
 CLAUDE_EFFORT = "low"            # thinking effort: low / medium / high / xhigh / max ("" = Claude Code's default)
 CLAUDE_TIMEOUT = 240             # seconds
 CLAUDE_EXTRA_ARGS = []           # any extra CLI flags you want to pass
+
 AUTO_TRANSLATE = True
 
 REQUIRE_URL_MATCH = True         # only accept pages that actually contain the YouTube video
@@ -41,9 +50,8 @@ MIN_LINKED_SCORE = 0.65          # 0..1: unverified candidates whose artist shar
 # Preference order. Remove/reorder freely.
 SOURCE_PRIORITY = ["vocadb", "utaitedb", "touhoudb", "vocaloidlyrics", "mikuwiki", "linkcore", "genius", "petitlyrics", "lrclib"]
 
-HTTP_TIMEOUT = (5, 12)           # (connect, read) seconds
-MAX_WORKERS = 16
-USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+HTTP_TIMEOUT = (5, 10)           # (connect, read) seconds
+USER_AGENT =("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 # ======================================================================
 
@@ -61,7 +69,7 @@ import threading
 import time
 import unicodedata
 import webbrowser
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from functools import lru_cache
 from difflib import SequenceMatcher
@@ -99,8 +107,13 @@ SESSION.mount("http://", _adapter)
 if PROXY_URL:
     SESSION.proxies = {"http": PROXY_URL, "https": PROXY_URL}
 
+class ChallengeBlocked(Exception):
+    pass
+
 def get_json(url, /, **params):
     r = SESSION.get(url, params=params or None, timeout=HTTP_TIMEOUT)
+    if r.status_code == 403 and r.headers.get("cf-mitigated") == "challenge":
+        raise ChallengeBlocked("blocked by a Cloudflare challenge, skipping")
     if r.status_code in (204, 404) or not r.content:
         return None
     r.raise_for_status()
@@ -115,6 +128,21 @@ def post_json(url, /, data=None, headers=None):
     r = SESSION.post(url, data=data, headers=headers, timeout=HTTP_TIMEOUT)
     r.raise_for_status()
     return r.json()
+
+def spawn(fn, *args):
+    """Run fn in a daemon thread; blocking requests can never hold the process open."""
+    fut = Future()
+
+    def run():
+        if not fut.set_running_or_notify_cancel():
+            return
+        try:
+            fut.set_result(fn(*args))
+        except BaseException as e:
+            fut.set_exception(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    return fut
 
 # ----------------------------------------------------------------------------- text helpers
 
@@ -328,13 +356,15 @@ class Cancelled(Exception):
     pass
 
 class Context:
-    def __init__(self, vid, pool, log):
+    def __init__(self, vid, log):
         self.vid = vid
         self.watch_url = f"https://www.youtube.com/watch?v={vid}"
         self._log = log
         self.cancel = threading.Event()
-        self._oembed_f = pool.submit(self._oembed)
-        self._db_f = {k: pool.submit(self._db, k) for k in DB_SITES if k in SOURCE_PRIORITY}
+        self.blocked = set()
+        self.blocked = set()
+        self._oembed_f = spawn(self._oembed)
+        self._db_f = {k: spawn(self._db, k) for k in DB_SITES if k in SOURCE_PRIORITY}
         self._lock = threading.Lock()
         self._ref = None
 
@@ -372,6 +402,10 @@ class Context:
     def _db(self, key):
         try:
             return fetch_db_song(DB_SITES[key], self.vid, self.json)
+        except ChallengeBlocked as e:
+            self.blocked.add(key)
+            self.log(f"[{key}] {e}")
+            return None
         except Exception as e:
             self.log(f"[{key}] lookup error: {e}")
             return None
@@ -400,10 +434,18 @@ class Context:
             "author_ids": link_ids(oe.get("author_url")),
         }
 
+    def _artist_ids(self, key, aid):
+        try:
+            art = self.json(f"{DB_SITES[key]}/api/artists/{aid}", fields="WebLinks") or {}
+        except Exception:
+            return set()
+        return link_ids(" ".join(w.get("url") or "" for w in art.get("webLinks") or []))
+
     def reference(self):
         with self._lock:
             if self._ref is None:
                 ref = self.yt_reference()
+                jobs = []
                 for key in self._db_f:
                     song = self.db_song(key)
                     if not song:
@@ -411,17 +453,14 @@ class Context:
                     ref["titles"] += song_names(song)
                     ref["artists"] += song_artists(song)
                     ref["links"] += [w.get("url") for w in song.get("webLinks") or [] if w.get("url")]
-                    for aid in song_artist_ids(song)[:3]:
-                        try:
-                            art = self.json(f"{DB_SITES[key]}/api/artists/{aid}", fields="WebLinks") or {}
-                        except Cancelled:
-                            raise
-                        except Exception:
-                            continue
-                        ref["author_ids"] |= link_ids(" ".join(w.get("url") or "" for w in art.get("webLinks") or []))
+                    jobs += [(key, aid) for aid in song_artist_ids(song)[:3]]
                     if not ref["lang"]:
                         picked = pick_db_lyrics(song.get("lyrics") or [])
                         ref["lang"] = picked[1] if picked else None
+                if jobs:
+                    with ThreadPoolExecutor(len(jobs)) as tp:
+                        for ids in tp.map(lambda ka: self._artist_ids(*ka), jobs):
+                            ref["author_ids"] |= ids
                 for k in ("titles", "artists", "links"):
                     ref[k] = dedupe(ref[k])
                 self._ref = ref
@@ -487,6 +526,8 @@ class DBSource:
 
     def find(self, ctx):
         song = ctx.db_song(self.key)
+        if self.key in ctx.blocked:
+            return []
         if song:
             return self._candidates([song], ctx, verified_by_pv=True)
         ctx.log(f"[{self.label}] no entry for this video, searching by name and artist")
@@ -507,10 +548,14 @@ class DBSource:
         for a in artists:
             data = ctx.json(f"{self.base}/api/artists", query=a, maxResults=3, nameMatchMode="Auto", lang="Default") or {}
             artist_ids += [x["id"] for x in data.get("items", []) if best_sim([x.get("name")], [a]) >= 0.8]
+        queries = []
         for t in titles:
             if artist_ids:  # title + author
-                add((ctx.json(f"{self.base}/api/songs", query=t, artistId=artist_ids[:3], **params) or {}).get("items"))
-            add((ctx.json(f"{self.base}/api/songs", query=t, **params) or {}).get("items"))  # title only; the artist may be credited differently
+                queries.append(dict(query=t, artistId=artist_ids[:3], **params))
+            queries.append(dict(query=t, **params))  # title only; the artist may be credited differently
+        with ThreadPoolExecutor(max(1, len(queries))) as tp:
+            for items in tp.map(lambda q: self._items(ctx, q), queries):
+                add(items)
         scored = []
         for it in found.values():
             names = song_names(it)
@@ -518,6 +563,13 @@ class DBSource:
             if best_sim(names, ref["titles"]) >= 0.6:
                 scored.append((score, it))
         return [it for _, it in sorted(scored, key=lambda x: -x[0])[:3]]
+
+    def _items(self, ctx, params):
+        try:
+            return (ctx.json(f"{self.base}/api/songs", **params) or {}).get("items")
+        except Exception as e:
+            ctx.log(f"[{self.label}] search failed: {e}")
+            return []
 
     def _candidates(self, songs, ctx, verified_by_pv=False):
         out = []
@@ -1137,24 +1189,27 @@ def find_lyrics(url, log):
     vid = extract_video_id(url)
     if not vid:
         raise ValueError("That doesn't look like a YouTube URL.")
-    pool = ThreadPoolExecutor(MAX_WORKERS)
-    ctx = Context(vid, pool, log)
+    ctx = Context(vid, log)
     try:
         sources = [SOURCES[k] for k in SOURCE_PRIORITY if k in SOURCES]
-        futures = {pool.submit(run_source, s, ctx): i for i, s in enumerate(sources)}
+        futures = {spawn(run_source, s, ctx): i for i, s in enumerate(sources)}
         results = [None] * len(sources)
+        verified = []  # (priority index, candidate)
         for f in as_completed(futures):
-            results[futures[f]] = f.result()
-            for res in results:
-                if res is None:
-                    break  # a higher-priority source is still running
-                good = [c for c in res if c.accepted]
-                if good:
-                    return max(good, key=lambda c: c.meta_score or 0)
+            i = futures[f]
+            results[i] = f.result()
+            verified += [(i, c) for c in results[i] if c.accepted and c.url_verified]
+            if verified:  # a confirmed hit ends the search; slower sources are cancelled below
+                idx, best = min(verified, key=lambda ic: (ic[0], -(ic[1].meta_score or 0)))
+                ctx.log(f"[{best.source}] confirmed the video, stopping the remaining sources")
+                return best
+        for res in results:
+            good = [c for c in res or [] if c.accepted]
+            if good:
+                return max(good, key=lambda c: c.meta_score or 0)  # nothing was URL-verified; keep source priority
         return pick_guess(results, ctx) if FALLBACK_TO_BEST_GUESS else None
     finally:
         ctx.cancel.set()  # in-flight workers stop at their next request and go quiet
-        pool.shutdown(wait=False, cancel_futures=True)
 
 # ----------------------------------------------------------------------------- translation
 
@@ -1202,19 +1257,34 @@ def clean_translation(text):
     lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in text.split("\n")]
     return tidy_lines("\n".join(lines))
 
-def find_claude():
-    exe = shutil.which(CLAUDE_BIN) or (CLAUDE_BIN if os.path.isfile(CLAUDE_BIN) else None)
+BACKENDS = {
+    "codex": {"label": "Codex", "bin": CODEX_BIN, "model": CODEX_MODEL, "effort": CODEX_EFFORT,
+              "timeout": CODEX_TIMEOUT, "extra": CODEX_EXTRA_ARGS},
+    "claude": {"label": "Claude Code", "bin": CLAUDE_BIN, "model": CLAUDE_MODEL, "effort": CLAUDE_EFFORT,
+               "timeout": CLAUDE_TIMEOUT, "extra": CLAUDE_EXTRA_ARGS},
+}
+
+def backend():
+    return BACKENDS[TRANSLATION_BACKEND]
+
+def backend_label():
+    b = backend()
+    return f"{b['label']} ({b['model'] or 'default model'})"
+
+def find_cli(name):
+    exe = shutil.which(name) or (name if os.path.isfile(name) else None)
     if exe:
         return exe
     home = os.path.expanduser("~")
-    for d in (f"{home}/.local/bin", f"{home}/.claude/local", "/usr/local/bin", "/opt/homebrew/bin"):
-        exe = shutil.which(CLAUDE_BIN, path=d)
+    for d in (f"{home}/.local/bin", f"{home}/.claude/local", f"{home}/.npm-global/bin", f"{home}/.bun/bin",
+              "/usr/local/bin", "/opt/homebrew/bin"):
+        exe = shutil.which(name, path=d)
         if exe:
             return exe
     shell = os.environ.get("SHELL")  # GUI launchers often lack the PATH set up in shell rc files
     if shell and os.name == "posix":
         try:
-            out = subprocess.run([shell, "-ilc", f"command -v {shlex.quote(CLAUDE_BIN)}"],
+            out = subprocess.run([shell, "-ilc", f"command -v {shlex.quote(name)}"],
                                  capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).stdout
             path = out.strip().splitlines()[-1] if out.strip() else ""
             return path if os.path.isfile(path) else None
@@ -1222,31 +1292,68 @@ def find_claude():
             return None
     return None
 
-def translate(c):
-    exe = find_claude()
+def ask_backend(prompt):
+    """Run the configured CLI non-interactively and return its raw text answer."""
+    b = backend()
+    exe = find_cli(b["bin"])
     if not exe:
-        raise RuntimeError(f"Claude Code CLI '{CLAUDE_BIN}' not found on PATH. Install it and run `claude` once to log in.")
+        raise RuntimeError(f"{b['label']} CLI '{b['bin']}' not found on PATH. "
+                           f"Install it and run `{b['bin']}` once to log in.")
+    env = os.environ.copy()
+    if USE_PROXY_FOR_TRANSLATION and PROXY_URL:
+        env["HTTPS_PROXY"] = env["HTTP_PROXY"] = PROXY_URL
+    workdir = tempfile.gettempdir()
+    out_path = None
+    if TRANSLATION_BACKEND == "codex":
+        fd, out_path = tempfile.mkstemp(prefix="ytlyrics-", suffix=".txt")
+        os.close(fd)
+        cmd = [exe, "exec", "--ephemeral", "--skip-git-repo-check", "--color", "never",
+               "--sandbox", "read-only", "--cd", workdir, "--output-last-message", out_path,
+               *(["--model", b["model"]] if b["model"] else []),
+               *(["--config", f'model_reasoning_effort="{b["effort"]}"'] if b["effort"] else []),
+               *b["extra"], "-"]
+        stdin = f"{SYSTEM_PROMPT}\n\n{prompt}"  # Codex has no system-prompt flag
+    else:
+        cmd = [exe, "-p", "--model", b["model"], "--output-format", "text",
+               *(["--effort", b["effort"]] if b["effort"] else []),
+               "--system-prompt", SYSTEM_PROMPT, *b["extra"]]
+        stdin = prompt
+    try:
+        proc = subprocess.run(
+            cmd, input=stdin, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=b["timeout"], env=env, cwd=workdir,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or f"{b['label']} failed").strip()[:800])
+        answer = ""
+        if out_path:
+            try:
+                with open(out_path, encoding="utf-8", errors="replace") as f:
+                    answer = f.read()
+            except OSError:
+                answer = proc.stdout
+        else:
+            answer = proc.stdout
+        if not answer.strip():
+            raise RuntimeError((proc.stderr or proc.stdout or f"{b['label']} returned nothing").strip()[:800])
+        return answer
+    finally:
+        if out_path:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+
+def translate(c):
     base = (c.language or "").split("-")[0]
     prompt = TRANSLATION_PROMPT.format(
         src=LANG_NAMES.get(base, "original-language"), tgt=TARGET_LANGUAGE, title=c.title,
         artist=f" by {c.artist}" if c.artist else "", lyrics=c.lyrics,
     )
-    env = os.environ.copy()
-    if USE_PROXY_FOR_CLAUDE and PROXY_URL:
-        env["HTTPS_PROXY"] = env["HTTP_PROXY"] = PROXY_URL
-    cmd = [exe, "-p", "--model", CLAUDE_MODEL, "--output-format", "text",
-           *(["--effort", CLAUDE_EFFORT] if CLAUDE_EFFORT else []),
-           "--system-prompt", SYSTEM_PROMPT, *CLAUDE_EXTRA_ARGS]
     want = len(c.lyrics.splitlines())
     for attempt in (1, 2):
-        proc = subprocess.run(
-            cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=CLAUDE_TIMEOUT, env=env, cwd=tempfile.gettempdir(),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            raise RuntimeError((proc.stderr or proc.stdout or "Claude Code returned nothing").strip()[:800])
-        out = clean_translation(proc.stdout)
+        out = clean_translation(ask_backend(prompt))
         if want < 8 or len(out.splitlines()) >= want * 0.5 or attempt == 2:  # far too short = the model refused, retry once
             return out
 
@@ -1305,7 +1412,7 @@ class App(tk.Tk):
 
         info = ttk.Frame(self, padding=(10, 0, 10, 4))
         info.pack(fill="x")
-        self.info_var = tk.StringVar(value=f"Target language: {TARGET_LANGUAGE}  |  model: {CLAUDE_MODEL}"
+        self.info_var = tk.StringVar(value=f"Target language: {TARGET_LANGUAGE}  |  backend: {backend_label()}"
                                            + (f"  |  proxy: {PROXY_URL}" if PROXY_URL else ""))
         ttk.Label(info, textvariable=self.info_var).pack(side="left")
         self.link = tk.Label(info, text="", fg="#2a6fdb", cursor="hand2")
@@ -1392,7 +1499,7 @@ class App(tk.Tk):
         rid = self.run_id
         self.tr_btn.configure(state="disabled")
         self._set(self.tr_txt, "")
-        self.status_var.set(f"Translating with Claude Code ({CLAUDE_MODEL})...")
+        self.status_var.set(f"Translating with {backend_label()}...")
         cand = self.current
 
         def work():
@@ -1400,7 +1507,7 @@ class App(tk.Tk):
             try:
                 self.q.put(("translation", rid, (translate(cand), time.perf_counter() - t0)))
             except subprocess.TimeoutExpired:
-                self.q.put(("tr_error", rid, "Claude Code timed out."))
+                self.q.put(("tr_error", rid, f"{backend()['label']} timed out."))
             except Exception as e:
                 self.q.put(("tr_error", rid, str(e)))
 
@@ -1412,7 +1519,10 @@ class App(tk.Tk):
                 kind, rid, payload = self.q.get_nowait()
                 if rid != self.run_id:
                     continue
-                getattr(self, f"_on_{kind}")(payload)
+                try:
+                    getattr(self, f"_on_{kind}")(payload)
+                except Exception as e:  # one bad message must not kill the queue pump
+                    self._log(f"UI error in {kind}: {e}")
         except queue.Empty:
             pass
         self.after(40, self._poll)
