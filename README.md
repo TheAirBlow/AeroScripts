@@ -13,13 +13,13 @@ cd Scripts
 Restart your shell afterwards. `--add-to-path` appends the directory with the script links to your `rc` file. Skip the flag if you prefer to do it yourself:
 
 ```bash
-export PATH="$HOME/.local/bin/aeroscripts:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Everything lives in two places:
 
 - the repo itself, with a `.venv` that is created on first use
-- `~/.local/bin/aeroscripts/` for the script links, `~/.config/aeroscripts/` for one settings file per script and `~/.cache/aeroscripts/` for caches
+- `~/.local/bin/` for the script links, `~/.config/aeroscripts/` for one settings file per script and `~/.cache/aeroscripts/` for caches
 
 Run `./aerocli doctor` if something does not work. `./aerocli unlink --remove-path` undoes the install, and your configs stay.
 

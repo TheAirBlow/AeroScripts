@@ -16,7 +16,7 @@ import time
 import unicodedata
 import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from difflib import SequenceMatcher
 from urllib.parse import quote, unquote, urlparse
@@ -54,7 +54,7 @@ DEFAULTS = {
     "target_language": "English",               # language the lyrics get translated INTO
     "target_language_code": "en",               # ISO code of the above; if the original is already this, no translation
     "proxy_url": "",                            # e.g. "http://user:pass@127.0.0.1:8080" or "socks5h://127.0.0.1:1080"
-    "use_proxy_for_translation": True,          # also route the translation CLI through proxy_url (sets HTTPS_PROXY)
+    "use_proxy_for_translation": False,         # also route the translation CLI through proxy_url (sets HTTPS_PROXY)
     "translation_backend": "claude",            # "codex" or "claude"
     "codex_bin": "codex",                       # executable name on PATH or full path
     "codex_model": "gpt-5.6-terra",             # "" = the model set in ~/.codex/config.toml
@@ -67,6 +67,7 @@ DEFAULTS = {
     "claude_timeout": 240,
     "claude_extra_args": [],
     "auto_translate": True,
+    "sync_scroll": True,                        # keep both panes scrolled to the same lyric line
     "require_url_match": True,                  # only accept pages that actually contain the YouTube video
     "unverified_min_meta_score": 0.85,          # only used when require_url_match is off
     "fallback_to_best_guess": True,             # if nothing is accepted, return the best unverified candidate
@@ -1299,7 +1300,7 @@ def ask_backend(prompt):
                *b["extra"], "-"]
         stdin = f"{SYSTEM_PROMPT}\n\n{prompt}"  # Codex has no system-prompt flag
     else:
-        cmd = [exe, "-p", "--model", b["model"], "--output-format", "text",
+        cmd = [exe, "-p", *(["--model", b["model"]] if b["model"] else []), "--output-format", "text",
                *(["--effort", b["effort"]] if b["effort"] else []),
                "--system-prompt", SYSTEM_PROMPT, *b["extra"]]
         stdin = prompt
@@ -1333,7 +1334,7 @@ def ask_backend(prompt):
 def translate(c):
     base = (c.language or "").split("-")[0]
     prompt = TRANSLATION_PROMPT.format(
-        src=LANG_NAMES.get(base, "original-language"), tgt=TARGET_LANGUAGE, title=c.title,
+        src=LANG_NAMES.get(base, "original-language"), tgt=TARGET_LANGUAGE, title=c.title or "unknown",
         artist=f" by {c.artist}" if c.artist else "", lyrics=c.lyrics,
     )
     want = len(c.lyrics.splitlines())
@@ -1359,6 +1360,7 @@ SETTINGS_FIELDS = [
     ("proxy_url", "Proxy URL", None),
     ("use_proxy_for_translation", "Proxy for translation", None),
     ("auto_translate", "Auto-translate", None),
+    ("sync_scroll", "Sync scroll", None),
     ("require_url_match", "Require video URL match", None),
     ("fallback_to_best_guess", "Fall back to best guess", None),
     ("min_guess_score", "Min guess score", None),
@@ -1376,6 +1378,7 @@ class App(tk.Tk):
         self.current = None
         self.text_font = tkfont.nametofont("TkTextFont").copy()
         self.text_font.configure(size=12)
+        self._syncing = False
         self._build()
         self._prefill_from_clipboard()
         self.after(40, self._poll)
@@ -1407,10 +1410,8 @@ class App(tk.Tk):
         entry.focus_set()
         self.find_btn = ttk.Button(top, text="Find lyrics", command=self.find)
         self.find_btn.pack(side="left")
-        self.tr_btn = ttk.Button(top, text="Translate", command=self.translate, state="disabled")
+        self.tr_btn = ttk.Button(top, text="Translate", command=self.translate)
         self.tr_btn.pack(side="left", padx=(6, 0))
-        self.auto_var = tk.BooleanVar(value=AUTO_TRANSLATE)
-        ttk.Checkbutton(top, text="Auto-translate", variable=self.auto_var).pack(side="left", padx=(8, 0))
         ttk.Button(top, text="Settings", command=self._open_settings).pack(side="left", padx=(8, 0))
 
         info = ttk.Frame(self, padding=(10, 0, 10, 4))
@@ -1422,11 +1423,13 @@ class App(tk.Tk):
         self.link.bind("<Button-1>", lambda _e: self.current and webbrowser.open(self.current.url))
 
         vpane = ttk.PanedWindow(self, orient="vertical")
-        vpane.pack(fill="both", expand=True, padx=10)
+        vpane.pack(fill="both", expand=True, padx=10, pady=(0, 8))
         hpane = ttk.PanedWindow(vpane, orient="horizontal")
         self.orig_txt = self._panel(hpane, "Original lyrics", "Copy original")
         self.tr_txt = self._panel(hpane, f"{TARGET_LANGUAGE} translation", "Copy translation")
         vpane.add(hpane, weight=5)
+        for src, dst in ((self.orig_txt, self.tr_txt), (self.tr_txt, self.orig_txt)):
+            src.configure(yscrollcommand=lambda *a, src=src, dst=dst: (src.vbar.set(*a), self._sync_scroll(src, dst)))
         logf = ttk.Frame(vpane)
         ttk.Label(logf, text="Log").pack(anchor="w")
         self.log_txt = ScrolledText(logf, height=7, wrap="word", state="disabled")
@@ -1446,6 +1449,22 @@ class App(tk.Tk):
         txt.pack(fill="both", expand=True, pady=(2, 6))
         pane.add(frame, weight=1)
         return txt
+
+    def _sync_scroll(self, src, dst):
+        """Scroll dst to the line matching src's top line (by line index, scaled when line counts differ)."""
+        if self._syncing or not SYNC_SCROLL:
+            return
+        n_src = int(src.index("end-1c").split(".")[0])
+        n_dst = int(dst.index("end-1c").split(".")[0])
+        if n_src <= 1 or n_dst <= 1:
+            return
+        top = int(src.index("@0,0").split(".")[0])
+        line = top if n_src == n_dst else round((top - 1) * (n_dst - 1) / (n_src - 1)) + 1
+        self._syncing = True
+        try:
+            dst.yview(f"{min(line, n_dst)}.0")
+        finally:
+            self._syncing = False
 
     @staticmethod
     def _info_text():
@@ -1487,7 +1506,7 @@ class App(tk.Tk):
                 self.status_var.set(f"Could not save settings: {e}")
                 return
             apply_config(new)
-            self.auto_var.set(new["auto_translate"])
+            self._sync_scroll(self.orig_txt, self.tr_txt)
             self.info_var.set(self._info_text())
             self.status_var.set(f"Settings saved to {config.path(NAME)}")
             win.destroy()
@@ -1515,6 +1534,7 @@ class App(tk.Tk):
     def _set(txt, value):
         txt.delete("1.0", "end")
         txt.insert("1.0", value)
+        txt.edit_reset()
 
     def _log(self, msg):
         self.log_txt.configure(state="normal")
@@ -1533,7 +1553,7 @@ class App(tk.Tk):
         self._set(self.orig_txt, "")
         self._set(self.tr_txt, "")
         self.link.configure(text="")
-        self.tr_btn.configure(state="disabled")
+        self.tr_btn.configure(state="normal")  # a translation still running for the old lookup is discarded
         self._log(f"--- lookup {extract_video_id(url)} ---")
         self.status_var.set("Searching sources...")
         threading.Thread(target=self._find_worker, args=(rid, url), daemon=True).start()
@@ -1547,13 +1567,15 @@ class App(tk.Tk):
             self.q.put(("error", rid, str(e)))
 
     def translate(self):
-        if not self.current:
+        text = tidy_lines(self.orig_txt.get("1.0", "end-1c"))
+        if not text:
+            self.status_var.set("Nothing to translate: paste lyrics on the left or find them first.")
             return
         rid = self.run_id
         self.tr_btn.configure(state="disabled")
         self._set(self.tr_txt, "")
         self.status_var.set(f"Translating with {backend_label()}...")
-        cand = self.current
+        cand = replace(self.current, lyrics=text) if self.current else Candidate("manual", "", "", "", text)
 
         def work():
             t0 = time.perf_counter()
@@ -1602,13 +1624,12 @@ class App(tk.Tk):
             bits.append(best.notes)
         self.info_var.set("  |  ".join(bits))
         self.link.configure(text="Open source page")
-        self.tr_btn.configure(state="normal")
         who = f"{best.title} by {best.artist or 'unknown artist'}"
         self.status_var.set(f"Best guess from {best.source} ({who}), not verified. {secs:.1f}s." if best.guess
                             else f"Found on {best.source} in {secs:.1f}s.")
         if lang.split("-")[0] == TARGET_LANGUAGE_CODE:
             self._set(self.tr_txt, f"(The original lyrics are already in {TARGET_LANGUAGE}.)")
-        elif self.auto_var.get():
+        elif AUTO_TRANSLATE:
             self.translate()
 
     def _on_translation(self, payload):

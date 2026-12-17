@@ -3,7 +3,6 @@
 import argparse
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tomllib
@@ -50,23 +49,32 @@ def discover():
         found[name] = path
     return found
 
+def own_links():
+    """Symlinks in BIN that point into this repo."""
+    return [p for p in BIN.iterdir() if p.is_symlink() and ROOT in Path(os.readlink(p)).parents] if BIN.is_dir() else []
+
 def link_all():
-    if BIN.exists():
-        shutil.rmtree(BIN)
-    BIN.mkdir(parents=True)
+    for link in own_links():
+        link.unlink()
+    BIN.mkdir(parents=True, exist_ok=True)
     table = Table(box=box.SIMPLE_HEAD)
     table.add_column("Command", style="name")
     table.add_column("Target", style="muted")
     for name, path in discover().items():
         path.chmod(path.stat().st_mode | 0o111)
-        (BIN / name).symlink_to(path)
+        link_to(BIN / name, path)
         table.add_row(name, str(path.relative_to(ROOT)))
     for tool in (ROOT / "aerocli", LAUNCHER):
         tool.chmod(tool.stat().st_mode | 0o111)
-        (BIN / tool.name).symlink_to(tool)
+        link_to(BIN / tool.name, tool)
         table.add_row(tool.name, tool.name)
     ui.console.print(table)
     ui.ok(f"Linked {len(table.rows)} commands into {ui.path(BIN)}")
+
+def link_to(link, target):
+    if link.exists() or link.is_symlink():
+        ui.fail(f"{link} already exists and is not an AeroScripts link")
+    link.symlink_to(target)
 
 def on_path():
     return str(BIN) in os.environ.get("PATH", "").split(":")
@@ -104,8 +112,10 @@ def cmd_install(args):
         ui.info("or rerun with [name]--add-to-path[/name]")
 
 def cmd_unlink(args):
-    shutil.rmtree(BIN, ignore_errors=True)
-    ui.ok(f"Removed {ui.path(BIN)}")
+    links = own_links()
+    for link in links:
+        link.unlink()
+    ui.ok(f"Removed {len(links)} links from {ui.path(BIN)}")
     if args.remove_path:
         for shell in selected_shells(args.shell):
             if SHELLS[shell][0].exists() and edit_rc(shell, False):
