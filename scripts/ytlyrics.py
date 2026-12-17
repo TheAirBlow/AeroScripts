@@ -1450,19 +1450,35 @@ class App(tk.Tk):
         pane.add(frame, weight=1)
         return txt
 
+    @staticmethod
+    def _px(txt, start, end):
+        return (txt.count(start, end, "ypixels") or (0,))[0]
+
+    def _scroll_pos(self, txt):
+        """Top of the view as a fractional logical line, measured in pixels so partial lines count."""
+        line = int(txt.index("@0,0").split(".")[0])
+        top = txt.yview()[0] * self._px(txt, "1.0", "end")
+        height = self._px(txt, f"{line}.0", f"{line + 1}.0") or 1
+        return line - 1 + min(max((top - self._px(txt, "1.0", f"{line}.0")) / height, 0), 1)
+
     def _sync_scroll(self, src, dst):
-        """Scroll dst to the line matching src's top line (by line index, scaled when line counts differ)."""
+        """Scroll dst to src's position, scaling by logical line count when the two texts differ."""
         if self._syncing or not SYNC_SCROLL:
             return
         n_src = int(src.index("end-1c").split(".")[0])
         n_dst = int(dst.index("end-1c").split(".")[0])
         if n_src <= 1 or n_dst <= 1:
             return
-        top = int(src.index("@0,0").split(".")[0])
-        line = top if n_src == n_dst else round((top - 1) * (n_dst - 1) / (n_src - 1)) + 1
+        pos = self._scroll_pos(src) * (n_dst - 1) / (n_src - 1)
+        line = min(int(pos), n_dst - 1) + 1
+        total = self._px(dst, "1.0", "end")
+        target = (self._px(dst, "1.0", f"{line}.0") + (pos - (line - 1)) * self._px(dst, f"{line}.0", f"{line + 1}.0")) / (total or 1)
+        if abs(dst.yview()[0] - target) * total < 0.5:
+            return
         self._syncing = True
         try:
-            dst.yview(f"{min(line, n_dst)}.0")
+            dst.yview_moveto(target)
+            dst.update_idletasks()  # Tk fires yscrollcommand on redraw; flush it while the guard is up
         finally:
             self._syncing = False
 
@@ -1621,7 +1637,7 @@ class App(tk.Tk):
                 "video URL verified" if best.url_verified else "URL NOT verified",
                 f"match: {best.meta_score:.2f}" if best.meta_score is not None else "match: n/a"]
         if best.notes:
-            bits.append(best.notes)
+            self._log(best.notes)
         self.info_var.set("  |  ".join(bits))
         self.link.configure(text="Open source page")
         who = f"{best.title} by {best.artist or 'unknown artist'}"
