@@ -1,0 +1,45 @@
+#!/bin/sh
+# Runs a script inside the AeroScripts venv, installing its "# requires:" packages on demand.
+set -e
+
+self=$(readlink -f "$0")
+root=$(dirname "$self")
+venv="$root/.venv"
+common="$root/requirements.txt"
+installed="$venv/.installed"
+stamp="$venv/.common"
+
+[ $# -ge 1 ] || { echo "usage: aerolaunch SCRIPT [ARGS...] | --setup" >&2; exit 2; }
+
+if [ ! -x "$venv/bin/python" ]; then
+    echo "[*] Creating virtual environment..." >&2
+    python3 -m venv "$venv" >&2
+fi
+
+if [ ! -f "$stamp" ] || [ "$common" -nt "$stamp" ]; then
+    echo "[*] Installing common dependencies..." >&2
+    "$venv/bin/python" -m pip install --upgrade pip >&2
+    "$venv/bin/python" -m pip install -r "$common" >&2
+    touch "$stamp"
+fi
+
+[ "$1" = "--setup" ] && exit 0
+script=$(readlink -f "$1")
+shift
+
+touch "$installed"
+missing=
+set -f
+for spec in $(sed -n 's/^# requires:[[:space:]]*//p' "$script" | head -n 1); do
+    grep -Fxq -- "$spec" "$installed" || missing="$missing $spec"
+done
+
+if [ -n "$missing" ]; then
+    echo "[*] Installing:$missing" >&2
+    # shellcheck disable=SC2086
+    "$venv/bin/python" -m pip install $missing >&2
+    for spec in $missing; do echo "$spec" >> "$installed"; done
+fi
+set +f
+
+PYTHONPATH="$root${PYTHONPATH:+:$PYTHONPATH}" exec "$venv/bin/python" "$script" "$@"

@@ -1,41 +1,23 @@
-#!/usr/bin/env bash
-""":"
-if [ -L "$0" ]; then
-    real_path=$(readlink -f "$0")
-else
-    real_path="$0"
-fi
-
-script_dir=$(dirname "$real_path")
-venv_python="$script_dir/venv/bin/python"
-
-if [ -x "$venv_python" ]; then
-    exec "$venv_python" "$real_path" "$@"
-else
-    echo "[!] WARNING: venv does not exist, falling back to system Python installation." >&2
-    echo "[!] Please run setup.sh in the Scripts directory to properly set everything up." >&2
-    exec /usr/bin/env python3 "$real_path" "$@"
-fi
-"""
-
+#!/usr/bin/env aerolaunch
+# requires: Pillow numpy ImageHash
+# Deletes duplicate files by sha256 and near-duplicate images by perceptual hash.
+import argparse
 from concurrent.futures import ProcessPoolExecutor
 from PIL import Image, ImageOps
-from tqdm import tqdm
 import numpy as np
 import imagehash
 import hashlib
-import signal
-import sys
 import os
+
+from aerolib import config
+from aerolib import ui
+from aerolib.cli import confirm, run
+from aerolib.files import count_files, iter_files
 
 IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.bmp', '.webp')
 
-def term(signum, frame):
-    print("Exiting...")
-    sys.exit(-1)
-signal.signal(signal.SIGINT, term)
-
-THRESHOLD = 8
+NAME = "deduplicate"
+DEFAULTS = {"threshold": 8, "ratio_tolerance": 0.02}
 
 def hash_file(file_path):
     hasher = hashlib.sha256()
@@ -76,19 +58,30 @@ def process(file_path):
 def is_discarded(file_path):
     return any(part.startswith('.discarded') for part in file_path.split(os.sep))
 
-def remove(file_path):
-    os.remove(file_path)
+def main():
+    cfg = config.load(NAME, DEFAULTS)
+    parser = argparse.ArgumentParser(prog=NAME, description="Delete duplicate files and near-duplicate images")
+    parser.add_argument("path", nargs="?", default=".", help="directory to deduplicate (default: .)")
+    parser.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="list duplicates without deleting them")
+    parser.add_argument("-t", "--threshold", type=int, default=cfg["threshold"], help="max perceptual hash distance (default: %(default)s)")
+    parser.add_argument("--ratio-tolerance", type=float, default=cfg["ratio_tolerance"], help="max aspect ratio difference (default: %(default)s)")
+    args = parser.parse_args()
 
-if __name__ == "__main__":
-    print("This will recursively DELETE duplicate files.")
-    choice = input("Do you want to continue? [y/N] ").strip().lower()
-    if choice != 'y':
-        print("Cancelled by user")
-        sys.exit(-1)
+    if not args.dry_run and not confirm(f"This will recursively DELETE duplicate files under {os.path.abspath(args.path)}.", args.yes):
+        ui.info("Cancelled")
+        return
 
-    paths = [os.path.join(root, name) for root, dirs, files in os.walk('.') for name in files]
+    def remove(file_path):
+        if args.dry_run:
+            ui.console.print(f"[warn]duplicate[/warn] {ui.path(file_path)}")
+        else:
+            os.remove(file_path)
+
+    total = count_files(args.path, skip_hidden=False)
     with ProcessPoolExecutor() as executor:
-        results = list(tqdm(executor.map(process, paths, chunksize=16), total=len(paths), unit="file"))
+        paths = (str(p) for p in iter_files(args.path, skip_hidden=False))
+        results = list(ui.track(executor.map(process, paths, chunksize=16), "Hashing files", total=total))
 
     results.sort(key=lambda r: (is_discarded(r["path"]), (r["img"][2] * r["img"][3]) if r["img"] else 0, r["size"]), reverse=True)
 
@@ -111,7 +104,7 @@ if __name__ == "__main__":
             pd = (kept_phash[:kept] != phash).sum(axis=1)
             dd = (kept_dhash[:kept] != dhash).sum(axis=1)
             rd = np.abs(kept_ratio[:kept] - ratio) / ratio
-            if ((pd <= THRESHOLD) & (dd <= THRESHOLD) & (rd < 0.02)).any():
+            if ((pd <= args.threshold) & (dd <= args.threshold) & (rd < args.ratio_tolerance)).any():
                 remove(r["path"])
                 deleted += 1
                 continue
@@ -122,4 +115,7 @@ if __name__ == "__main__":
 
         unique += 1
 
-    print(f"{deleted} duplicates of {unique} unique files deleted")
+    ui.ok(f"{deleted} duplicate(s) {'found' if args.dry_run else 'deleted'}, {unique} unique file(s) kept")
+
+if __name__ == "__main__":
+    run(main)

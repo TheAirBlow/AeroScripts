@@ -1,60 +1,7 @@
-#!/usr/bin/env bash
-""":"
-if [ -L "$0" ]; then
-    real_path=$(readlink -f "$0")
-else
-    real_path="$0"
-fi
+#!/usr/bin/env aerolaunch
+# requires: requests[socks] beautifulsoup4 lxml pykakasi unidecode
 
-script_dir=$(dirname "$real_path")
-venv_python="$script_dir/venv/bin/python"
-
-if [ -x "$venv_python" ]; then
-    exec "$venv_python" "$real_path" "$@"
-else
-    echo "[!] WARNING: venv does not exist, falling back to system Python installation." >&2
-    echo "[!] Please run setup.sh in the Scripts directory to properly set everything up." >&2
-    exec /usr/bin/env python3 "$real_path" "$@"
-fi
-"""
-
-# =============================== CONFIG ===============================
-TARGET_LANGUAGE = "English"      # language the lyrics get translated INTO
-TARGET_LANGUAGE_CODE = "en"      # ISO code of the above; if the original is already this, no translation
-
-PROXY_URL = None                 # e.g. "http://user:pass@127.0.0.1:8080" or "socks5h://127.0.0.1:1080"
-USE_PROXY_FOR_TRANSLATION = True # also route the translation CLI through PROXY_URL (sets HTTPS_PROXY)
-
-TRANSLATION_BACKEND = "claude"   # "codex" or "claude"
-
-CODEX_BIN = "codex"              # Codex CLI executable (name on PATH or full path)
-CODEX_MODEL = "gpt-5.6-terra"    # "" = the model set in ~/.codex/config.toml
-CODEX_EFFORT = "low"             # reasoning effort: low / medium / high / xhigh ("" = Codex's default)
-CODEX_TIMEOUT = 240              # seconds
-CODEX_EXTRA_ARGS = []            # any extra CLI flags you want to pass
-
-CLAUDE_BIN = "claude"            # Claude Code executable (name on PATH or full path)
-CLAUDE_MODEL = "opus"
-CLAUDE_EFFORT = "low"            # thinking effort: low / medium / high / xhigh / max ("" = Claude Code's default)
-CLAUDE_TIMEOUT = 240             # seconds
-CLAUDE_EXTRA_ARGS = []           # any extra CLI flags you want to pass
-
-AUTO_TRANSLATE = True
-
-REQUIRE_URL_MATCH = True         # only accept pages that actually contain the YouTube video
-UNVERIFIED_MIN_META_SCORE = 0.85 # only used when REQUIRE_URL_MATCH is False
-FALLBACK_TO_BEST_GUESS = True    # if nothing is accepted, return the best unverified candidate (never romanized/translated ones)
-MIN_GUESS_SCORE = 0.5            # 0..1: a best guess scoring below this is treated as "nothing found"
-MIN_LINKED_SCORE = 0.65          # 0..1: unverified candidates whose artist shares a profile link (twitter, youtube...) with the video's artist are accepted from here
-
-# Preference order. Remove/reorder freely.
-SOURCE_PRIORITY = ["vocadb", "utaitedb", "touhoudb", "vocaloidlyrics", "mikuwiki", "linkcore", "genius", "petitlyrics", "lrclib"]
-
-HTTP_TIMEOUT = (5, 10)           # (connect, read) seconds
-USER_AGENT =("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-              "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-# ======================================================================
-
+import argparse
 import base64
 import json
 import os
@@ -63,7 +10,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -79,6 +25,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
+
+from aerolib.cli import run as run_main
 
 try:
     import pykakasi
@@ -96,16 +44,56 @@ try:
 except ImportError:
     HTML_PARSER = "html.parser"
 
+from rich.panel import Panel
+from rich.text import Text
+
+from aerolib import config, ui
+
+NAME = "ytlyrics"
+DEFAULTS = {
+    "target_language": "English",               # language the lyrics get translated INTO
+    "target_language_code": "en",               # ISO code of the above; if the original is already this, no translation
+    "proxy_url": "",                            # e.g. "http://user:pass@127.0.0.1:8080" or "socks5h://127.0.0.1:1080"
+    "use_proxy_for_translation": True,          # also route the translation CLI through proxy_url (sets HTTPS_PROXY)
+    "translation_backend": "claude",            # "codex" or "claude"
+    "codex_bin": "codex",                       # executable name on PATH or full path
+    "codex_model": "gpt-5.6-terra",             # "" = the model set in ~/.codex/config.toml
+    "codex_effort": "low",                      # low / medium / high / xhigh ("" = Codex's default)
+    "codex_timeout": 240,                       # seconds
+    "codex_extra_args": [],
+    "claude_bin": "claude",
+    "claude_model": "opus",
+    "claude_effort": "low",                     # low / medium / high / xhigh / max ("" = Claude Code's default)
+    "claude_timeout": 240,
+    "claude_extra_args": [],
+    "auto_translate": True,
+    "require_url_match": True,                  # only accept pages that actually contain the YouTube video
+    "unverified_min_meta_score": 0.85,          # only used when require_url_match is off
+    "fallback_to_best_guess": True,             # if nothing is accepted, return the best unverified candidate
+    "min_guess_score": 0.5,                     # 0..1: a best guess below this is treated as "nothing found"
+    "min_linked_score": 0.65,                   # 0..1: unverified candidates sharing an artist profile link are accepted from here
+    "source_priority": ["vocadb", "utaitedb", "touhoudb", "vocaloidlyrics", "mikuwiki", "linkcore", "genius", "petitlyrics", "lrclib"],
+    "http_timeout": [5, 10],                    # [connect, read] seconds
+    "user_agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"),
+}
+
 # ----------------------------------------------------------------------------- HTTP
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.8,ja;q=0.6"})
+SESSION.headers.update({"Accept-Language": "en-US,en;q=0.8,ja;q=0.6"})
 _adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32,
                        max_retries=Retry(total=1, backoff_factor=0.3, status_forcelist=(502, 503, 504)))
 SESSION.mount("https://", _adapter)
 SESSION.mount("http://", _adapter)
-if PROXY_URL:
-    SESSION.proxies = {"http": PROXY_URL, "https": PROXY_URL}
+def apply_config(cfg):
+    """Publishes config values as UPPER_CASE module globals and refreshes the HTTP session."""
+    globals().update({k.upper(): v for k, v in cfg.items()})
+    globals()["HTTP_TIMEOUT"] = tuple(cfg["http_timeout"])
+    SESSION.headers["User-Agent"] = cfg["user_agent"]
+    SESSION.proxies = {"http": cfg["proxy_url"], "https": cfg["proxy_url"]} if cfg["proxy_url"] else {}
+
+apply_config(config.load(NAME, DEFAULTS))
 
 class ChallengeBlocked(Exception):
     pass
@@ -1245,7 +1233,6 @@ _PUNCT_MAP = {
 }
 _FULLWIDTH_MAP = {"「": '"', "」": '"', "『": '"', "』": '"', "〜": "~", "～": "~", "\u3000": " "}
 
-
 def clean_translation(text):
     text = re.sub(r"^\s*```[a-zA-Z]*\s*\n|\n\s*```\s*$", "", text.strip())
     text = re.sub(r"^\s*</?lyrics>\s*$", "", text, flags=re.M)
@@ -1257,15 +1244,13 @@ def clean_translation(text):
     lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in text.split("\n")]
     return tidy_lines("\n".join(lines))
 
-BACKENDS = {
-    "codex": {"label": "Codex", "bin": CODEX_BIN, "model": CODEX_MODEL, "effort": CODEX_EFFORT,
-              "timeout": CODEX_TIMEOUT, "extra": CODEX_EXTRA_ARGS},
-    "claude": {"label": "Claude Code", "bin": CLAUDE_BIN, "model": CLAUDE_MODEL, "effort": CLAUDE_EFFORT,
-               "timeout": CLAUDE_TIMEOUT, "extra": CLAUDE_EXTRA_ARGS},
-}
-
 def backend():
-    return BACKENDS[TRANSLATION_BACKEND]
+    return {
+        "codex": {"label": "Codex", "bin": CODEX_BIN, "model": CODEX_MODEL, "effort": CODEX_EFFORT,
+                  "timeout": CODEX_TIMEOUT, "extra": CODEX_EXTRA_ARGS},
+        "claude": {"label": "Claude Code", "bin": CLAUDE_BIN, "model": CLAUDE_MODEL, "effort": CLAUDE_EFFORT,
+                   "timeout": CLAUDE_TIMEOUT, "extra": CLAUDE_EXTRA_ARGS},
+    }[TRANSLATION_BACKEND]
 
 def backend_label():
     b = backend()
@@ -1363,6 +1348,23 @@ import tkinter as tk
 from tkinter import ttk, font as tkfont
 from tkinter.scrolledtext import ScrolledText
 
+SETTINGS_FIELDS = [
+    ("target_language", "Target language", None),
+    ("target_language_code", "Language code", None),
+    ("translation_backend", "Translation backend", ["claude", "codex"]),
+    ("claude_model", "Claude model", None),
+    ("claude_effort", "Claude effort", ["", "low", "medium", "high", "xhigh", "max"]),
+    ("codex_model", "Codex model", None),
+    ("codex_effort", "Codex effort", ["", "low", "medium", "high", "xhigh"]),
+    ("proxy_url", "Proxy URL", None),
+    ("use_proxy_for_translation", "Proxy for translation", None),
+    ("auto_translate", "Auto-translate", None),
+    ("require_url_match", "Require video URL match", None),
+    ("fallback_to_best_guess", "Fall back to best guess", None),
+    ("min_guess_score", "Min guess score", None),
+    ("source_priority", "Sources (comma separated)", None),
+]
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -1409,11 +1411,11 @@ class App(tk.Tk):
         self.tr_btn.pack(side="left", padx=(6, 0))
         self.auto_var = tk.BooleanVar(value=AUTO_TRANSLATE)
         ttk.Checkbutton(top, text="Auto-translate", variable=self.auto_var).pack(side="left", padx=(8, 0))
+        ttk.Button(top, text="Settings", command=self._open_settings).pack(side="left", padx=(8, 0))
 
         info = ttk.Frame(self, padding=(10, 0, 10, 4))
         info.pack(fill="x")
-        self.info_var = tk.StringVar(value=f"Target language: {TARGET_LANGUAGE}  |  backend: {backend_label()}"
-                                           + (f"  |  proxy: {PROXY_URL}" if PROXY_URL else ""))
+        self.info_var = tk.StringVar(value=self._info_text())
         ttk.Label(info, textvariable=self.info_var).pack(side="left")
         self.link = tk.Label(info, text="", fg="#2a6fdb", cursor="hand2")
         self.link.pack(side="right")
@@ -1444,6 +1446,57 @@ class App(tk.Tk):
         txt.pack(fill="both", expand=True, pady=(2, 6))
         pane.add(frame, weight=1)
         return txt
+
+    @staticmethod
+    def _info_text():
+        return (f"Target language: {TARGET_LANGUAGE}  |  backend: {backend_label()}"
+                + (f"  |  proxy: {PROXY_URL}" if PROXY_URL else ""))
+
+    def _open_settings(self):
+        win = tk.Toplevel(self)
+        win.title("Settings")
+        win.transient(self)
+        form = ttk.Frame(win, padding=12)
+        form.pack(fill="both", expand=True)
+        current = config.load(NAME, DEFAULTS)
+        vars_ = {}
+        for row, (key, label, choices) in enumerate(SETTINGS_FIELDS):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 10))
+            default = DEFAULTS[key]
+            if isinstance(default, bool):
+                var = tk.BooleanVar(value=current[key])
+                ttk.Checkbutton(form, variable=var).grid(row=row, column=1, sticky="w")
+            else:
+                value = current[key]
+                var = tk.StringVar(value=", ".join(map(str, value)) if isinstance(value, list) else str(value))
+                if choices:
+                    ttk.Combobox(form, textvariable=var, values=choices, state="readonly", width=38).grid(row=row, column=1, sticky="we")
+                else:
+                    ttk.Entry(form, textvariable=var, width=40).grid(row=row, column=1, sticky="we")
+            vars_[key] = var
+
+        def save():
+            new = dict(current)
+            for key, var in vars_.items():
+                default = DEFAULTS[key]
+                raw = var.get()
+                new[key] = raw if isinstance(default, bool) else config.coerce(str(raw), default)
+            try:
+                config.save_overrides(NAME, new, DEFAULTS)
+            except OSError as e:
+                self.status_var.set(f"Could not save settings: {e}")
+                return
+            apply_config(new)
+            self.auto_var.set(new["auto_translate"])
+            self.info_var.set(self._info_text())
+            self.status_var.set(f"Settings saved to {config.path(NAME)}")
+            win.destroy()
+
+        buttons = ttk.Frame(form)
+        buttons.grid(row=len(SETTINGS_FIELDS), column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(buttons, text="Save", command=save).pack(side="right")
+        form.columnconfigure(1, weight=1)
 
     def _prefill_from_clipboard(self):
         try:
@@ -1569,16 +1622,38 @@ class App(tk.Tk):
         self.status_var.set("Translation failed (see log).")
         self._log(f"Translation error: {msg}")
 
-if len(sys.argv) > 1:
-    best = find_lyrics(sys.argv[1], print)
+def main():
+    parser = argparse.ArgumentParser(prog=NAME, description="Find lyrics for a YouTube video and translate them")
+    parser.add_argument("url", nargs="?", help="YouTube URL (omit to open the GUI)")
+    parser.add_argument("-t", "--translate", action="store_true", help="translate the lyrics (CLI mode)")
+    parser.add_argument("-b", "--backend", choices=["claude", "codex"], help="translation backend for this run")
+    parser.add_argument("-l", "--language", help="target language name for this run")
+    parser.add_argument("--language-code", help="target language ISO code for this run")
+    args = parser.parse_args()
+
+    overrides = {"translation_backend": args.backend, "target_language": args.language,
+                 "target_language_code": args.language_code}
+    cfg = config.load(NAME, DEFAULTS)
+    cfg.update({k: v for k, v in overrides.items() if v})
+    apply_config(cfg)
+
+    if not args.url:
+        App().mainloop()
+        return
+    best = find_lyrics(args.url, lambda m: ui.console.print(Text(m, style="muted")))
     if not best:
-        sys.exit("No verified lyrics found.")
-    print(f"\n== {best.source}: {best.title} - {best.artist} ({best.language}) {best.url}"
-          + (f"\n[{best.notes}]" if best.guess else "") + f"\n\n{best.lyrics}")
-    if "--translate" in sys.argv:
+        ui.fail("No verified lyrics found")
+    if best.guess:
+        ui.warn(best.notes)
+    ui.console.print(Panel(Text(best.lyrics), title=Text(f"{best.title} - {best.artist}", style="name"),
+                           subtitle=Text(f"{best.source} | {best.language} | {best.url}", style="muted"), border_style="info"))
+    if args.translate:
         if (best.language or "").split("-")[0] == TARGET_LANGUAGE_CODE:
-            print(f"\n(The original lyrics are already in {TARGET_LANGUAGE}.)")
+            ui.info(f"The original lyrics are already in {TARGET_LANGUAGE}.")
         else:
-            print(f"\n== {TARGET_LANGUAGE}\n\n{translate(best)}")
-else:
-    App().mainloop()
+            with ui.console.status(f"Translating with {backend_label()}"):
+                translated = translate(best)
+            ui.console.print(Panel(Text(translated), title=Text(f"{TARGET_LANGUAGE} translation", style="name"), border_style="ok"))
+
+if __name__ == "__main__":
+    run_main(main)

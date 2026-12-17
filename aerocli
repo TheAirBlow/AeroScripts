@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""AeroScripts manager: links scripts, prepares dependencies, edits PATH."""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from aerolib.config import BIN, CACHE_DIR, ROOT, SCRIPTS  # noqa: E402
+
+LAUNCHER = ROOT / "aerolaunch"
+VENV_PYTHON = ROOT / ".venv" / "bin" / "python"
+
+try:
+    from aerolib import config, ui  # noqa: E402
+except ImportError:
+    # First run: build the venv (it holds rich) and restart inside it.
+    if os.environ.get("AEROCLI_BOOTSTRAPPED"):
+        raise
+    subprocess.run([str(LAUNCHER), "--setup"], check=True)
+    os.execve(str(VENV_PYTHON), [str(VENV_PYTHON), *sys.argv], {**os.environ, "AEROCLI_BOOTSTRAPPED": "1"})
+
+from rich import box  # noqa: E402
+from rich.syntax import Syntax  # noqa: E402
+from rich.table import Table  # noqa: E402
+
+PATH_LINE = f'export PATH="{BIN}:$PATH"'
+FISH_LINE = f'fish_add_path "{BIN}"'
+MARK_START = "# >>> aeroscripts >>>"
+MARK_END = "# <<< aeroscripts <<<"
+SHELLS = {
+    "zsh": (Path.home() / ".zshrc", PATH_LINE),
+    "bash": (Path.home() / ".bashrc", PATH_LINE),
+    "fish": (Path.home() / ".config/fish/config.fish", FISH_LINE),
+}
+
+def discover():
+    """Maps link name to script path. Subfolders prefix the name with '<folder>-'."""
+    found = {}
+    for path in sorted(SCRIPTS.rglob("*")):
+        if path.suffix not in (".py", ".sh") or not path.is_file():
+            continue
+        name = config.link_name(path)
+        if name in found:
+            ui.fail(f"Name collision on '{name}': {found[name]} and {path}")
+        found[name] = path
+    return found
+
+def link_all():
+    if BIN.exists():
+        shutil.rmtree(BIN)
+    BIN.mkdir(parents=True)
+    table = Table(box=box.SIMPLE_HEAD)
+    table.add_column("Command", style="name")
+    table.add_column("Target", style="muted")
+    for name, path in discover().items():
+        path.chmod(path.stat().st_mode | 0o111)
+        (BIN / name).symlink_to(path)
+        table.add_row(name, str(path.relative_to(ROOT)))
+    for tool in (ROOT / "aerocli", LAUNCHER):
+        tool.chmod(tool.stat().st_mode | 0o111)
+        (BIN / tool.name).symlink_to(tool)
+        table.add_row(tool.name, tool.name)
+    ui.console.print(table)
+    ui.ok(f"Linked {len(table.rows)} commands into {ui.path(BIN)}")
+
+def on_path():
+    return str(BIN) in os.environ.get("PATH", "").split(":")
+
+def block(line):
+    return f"{MARK_START}\n{line}\n{MARK_END}\n"
+
+def strip_block(text):
+    return re.sub(rf"\n?{re.escape(MARK_START)}.*?{re.escape(MARK_END)}\n?", "", text, flags=re.S)
+
+def edit_rc(shell, add):
+    rc, line = SHELLS[shell]
+    if not rc.exists():
+        return False
+    text = strip_block(rc.read_text())
+    if add:
+        text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + block(line)
+    rc.write_text(text)
+    return True
+
+def selected_shells(choice):
+    return list(SHELLS) if choice == "all" else [choice]
+
+def cmd_install(args):
+    link_all()
+    if args.add_to_path:
+        done = [s for s in selected_shells(args.shell) if edit_rc(s, True)]
+        if done:
+            ui.ok(f"PATH block written for {', '.join(done)}. Restart your shell to pick it up.")
+        else:
+            ui.warn("No shell rc file found to edit")
+    elif not on_path():
+        ui.warn(f"{ui.path(BIN)} is not in your PATH. Add it with:")
+        ui.console.print(Syntax(PATH_LINE, "bash"))
+        ui.info("or rerun with [name]--add-to-path[/name]")
+
+def cmd_unlink(args):
+    shutil.rmtree(BIN, ignore_errors=True)
+    ui.ok(f"Removed {ui.path(BIN)}")
+    if args.remove_path:
+        for shell in selected_shells(args.shell):
+            if SHELLS[shell][0].exists() and edit_rc(shell, False):
+                ui.ok(f"PATH block removed from {ui.path(SHELLS[shell][0])}")
+
+def requires(path):
+    for line in path.read_text(errors="ignore").splitlines()[:10]:
+        if line.startswith("# requires:"):
+            return line.split(":", 1)[1].split()
+    return []
+
+def cmd_deps(args):
+    scripts = discover()
+    names = args.names or [n for n, p in scripts.items() if p.suffix == ".py"]
+    specs = []
+    for name in names:
+        if name not in scripts:
+            ui.fail(f"Unknown script '{name}'")
+        specs += [s for s in requires(scripts[name]) if s not in specs]
+    if specs:
+        subprocess.run([str(VENV_PYTHON), "-m", "pip", "install", *specs], check=True)
+        with (ROOT / ".venv" / ".installed").open("a") as f:
+            f.writelines(f"{s}\n" for s in specs)
+    ui.ok(f"{len(specs)} package(s) ensured")
+
+def cmd_doctor(_args):
+    checks = [("PATH contains the link directory", on_path()), ("venv exists", VENV_PYTHON.exists())]
+    checks += [(f"link for {name}", (BIN / name).is_symlink()) for name in discover()]
+    for label, passed in checks:
+        ui.console.print(f"[ok]✔[/ok] {label}" if passed else f"[err]✖[/err] {label}")
+    if not all(passed for _, passed in checks):
+        raise SystemExit(1)
+
+def cmd_config(args):
+    if args.name not in discover():
+        ui.fail(f"Unknown script '{args.name}'")
+    file = config.path(args.name)
+    if args.action == "path":
+        print(file)
+    elif args.action == "show":
+        if file.exists():
+            ui.console.print(Syntax(file.read_text(), "toml", theme="ansi_dark"))
+        else:
+            ui.info(f"No overrides set ({ui.path(file)})")
+    elif args.action == "edit":
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch(mode=0o600)
+        subprocess.run([*os.environ.get("EDITOR", "nano").split(), str(file)])
+    elif args.action == "get":
+        print(config.read(args.name).get(args.key, ""))
+    elif args.action == "set":
+        data = config.read(args.name)
+        try:
+            data[args.key] = tomllib.loads(f"v = {args.value}")["v"]
+        except tomllib.TOMLDecodeError:
+            data[args.key] = args.value
+        config.save(args.name, data)
+        ui.ok(f"{args.key} = {data[args.key]!r}")
+    elif args.action == "unset":
+        data = config.read(args.name)
+        data.pop(args.key, None)
+        config.save(args.name, data)
+        ui.ok(f"{args.key} removed")
+
+def cmd_cache(args):
+    files = sorted(CACHE_DIR.glob("*")) if CACHE_DIR.exists() else []
+    if args.name:
+        files = [f for f in files if f.stem == args.name]
+        if not files:
+            ui.fail(f"No cache named '{args.name}'")
+    if args.action == "clear":
+        for f in files:
+            f.unlink()
+        ui.ok(f"Cleared {len(files)} cache file(s) from {ui.path(CACHE_DIR)}")
+        return
+    if not files:
+        ui.info(f"The cache is empty ({ui.path(CACHE_DIR)})")
+        return
+    table = Table(box=box.SIMPLE_HEAD)
+    table.add_column("Cache", style="name")
+    table.add_column("Entries", justify="right")
+    table.add_column("Size", justify="right")
+    for f in files:
+        table.add_row(f.stem, str(len(f.read_text().splitlines())), f"{f.stat().st_size:,} B")
+    ui.console.print(table)
+
+def main():
+    parser = argparse.ArgumentParser(prog="aerocli", description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    shell_opts = argparse.ArgumentParser(add_help=False)
+    shell_opts.add_argument("--shell", choices=[*SHELLS, "all"], default="all",
+                            help="rc file to edit (default: all that exist)")
+
+    p = sub.add_parser("install", parents=[shell_opts], help="link scripts and set up the venv")
+    p.add_argument("--add-to-path", action="store_true", help="append the bin dir to your shell rc files")
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("unlink", parents=[shell_opts], help="remove the links")
+    p.add_argument("--remove-path", action="store_true", help="also strip the PATH block from rc files")
+    p.set_defaults(func=cmd_unlink)
+
+    p = sub.add_parser("deps", help="pre-install script dependencies")
+    p.add_argument("names", nargs="*", help="link names (default: all Python scripts)")
+    p.set_defaults(func=cmd_deps)
+
+    p = sub.add_parser("config", help="inspect or edit a script's config file")
+    p.add_argument("name", help="link name, e.g. ytlyrics or discord-stats")
+    p.add_argument("action", nargs="?", default="show", choices=["show", "path", "edit", "get", "set", "unset"])
+    p.add_argument("key", nargs="?")
+    p.add_argument("value", nargs="?", help="TOML literal or plain string")
+    p.set_defaults(func=cmd_config)
+
+    p = sub.add_parser("cache", help="list or clear script caches")
+    p.add_argument("action", nargs="?", default="list", choices=["list", "clear"])
+    p.add_argument("name", nargs="?", help="cache to act on, e.g. bulkdl (default: all)")
+    p.set_defaults(func=cmd_cache)
+
+    sub.add_parser("doctor", help="check PATH, venv and links").set_defaults(func=cmd_doctor)
+
+    args = parser.parse_args()
+    if args.cmd == "config" and args.action in ("get", "set", "unset") and not args.key:
+        parser.error(f"'{args.action}' needs a key")
+    if args.cmd == "config" and args.action == "set" and args.value is None:
+        parser.error("'set' needs a value")
+    args.func(args)
+
+if __name__ == "__main__":
+    main()

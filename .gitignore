@@ -1,2 +1,18 @@
-venv/
+# Python
+.venv/
 __pycache__/
+*.py[cod]
+*.egg-info/
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local env and secrets
+.env
+*.toml.local
+
+# Claude Code local settings
+.claude/
