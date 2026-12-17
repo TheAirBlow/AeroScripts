@@ -1538,7 +1538,7 @@ class App(tk.Tk):
 
     def _log(self, msg):
         self.log_txt.configure(state="normal")
-        self.log_txt.insert("end", msg + "\n")
+        self.log_txt.insert("end", ("\n" if self.log_txt.index("end-1c") != "1.0" else "") + msg)
         self.log_txt.see("end")
         self.log_txt.configure(state="disabled")
 
